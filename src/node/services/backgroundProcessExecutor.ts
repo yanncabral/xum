@@ -12,7 +12,12 @@
  * Works identically for local and SSH runtimes.
  */
 
-import type { Runtime, BackgroundHandle, ExecStream } from "@/node/runtime/Runtime";
+import {
+  toExecPath,
+  type Runtime,
+  type BackgroundHandle,
+  type ExecStream,
+} from "@/node/runtime/Runtime";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { log } from "./log";
@@ -124,7 +129,7 @@ export async function spawnProcess(
   // Get temp directory from runtime (absolute path, runtime-agnostic)
   const tempDir = await runtime.tempDir();
   const bgOutputDir = `${tempDir}/${BG_OUTPUT_SUBDIR}`;
-  const execCwd = runtime.mapPathForExec?.(options.cwd) ?? options.cwd;
+  const execCwd = toExecPath(runtime, options.cwd);
 
   // Use shell-safe quoting for paths (handles spaces, special chars)
   const quotePath = quotePathForShell;

@@ -635,6 +635,20 @@ export interface Runtime {
 }
 
 /**
+ * Apply {@link Runtime.mapPathForExec}, falling back to the input path.
+ *
+ * Callers embed host-visible paths into text that is executed in the exec
+ * namespace — hook `XUM_PROJECT_DIR`/`tool_env` paths, the background wrapper
+ * script's `cd` — so each site repeated the same optional-call-plus-identity
+ * fallback (issue #3709). Centralizing it keeps the fallback from being
+ * forgotten: a bare optional call yields `undefined` on the runtimes (all but
+ * devcontainer) that leave the method unimplemented.
+ */
+export function toExecPath(runtime: Pick<Runtime, "mapPathForExec">, filePath: string): string {
+  return runtime.mapPathForExec?.(filePath) ?? filePath;
+}
+
+/**
  * Error thrown by runtime implementations
  */
 export class RuntimeError extends Error {
