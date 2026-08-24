@@ -4916,6 +4916,47 @@ describe("TaskService", () => {
     expect(snapshot?.error).toBeUndefined();
   });
 
+  test("history read failure on uncorrelated wake end still settles the handle as interrupted", async () => {
+    // Without history we cannot classify the end, but it is the only stream-end
+    // that can settle the waiter. The supersede fallback preserves the
+    // pre-existing fail-safe instead of stranding the handle as running.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+
+    // Inject for every read in this test: handleStreamEnd performs earlier
+    // history reads that would consume a one-shot mock.
+    spyOn(historyService, "getHistoryFromLatestBoundary").mockImplementation(() =>
+      Promise.resolve(Err("Failed to read history from boundary: injected test failure"))
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_wake_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Wake output" }],
+    });
+
+    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
+    expect(snapshot).toMatchObject({
+      status: "interrupted",
+      error: "Workspace turn superseded by an uncorrelated workspace stream-end",
+    });
+  });
+
   test("idle uncorrelated wake stream-end settles the delegated turn from the wake output", async () => {
     // When a synthetic wake's stream is the delegated turn's last activity and
     // nothing else is queued or streaming, that end IS the turn outcome.

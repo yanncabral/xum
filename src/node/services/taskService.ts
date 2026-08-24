@@ -11150,7 +11150,11 @@ export class TaskService {
         handleId: record.handleId,
         error: historyResult.error,
       });
-      return false;
+      // Terminal fallback: without history we cannot classify this end, and it
+      // is the only stream-end that can settle the waiter. Staying active would
+      // strand the owner's wait, so preserve the pre-existing supersede settle.
+      await this.settleWorkspaceTurnSupersededFromUncorrelatedStreamEnd(record, event);
+      return true;
     }
 
     let streamEndIndex = -1;
