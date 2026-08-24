@@ -72,6 +72,12 @@ export interface WorkspaceTurnTaskHandleRecord {
     metadata: StreamEndEvent["metadata"];
   };
   deferredMessageIds?: string[];
+  /**
+   * True only for a terminal settlement produced from an uncorrelated synthetic
+   * wake stream-end (no turn correlation existed on that stream). A later
+   * strictly-correlated stream-end may replace this provisional outcome.
+   */
+  provisionalOutcome?: boolean;
   error?: string;
   /**
    * How the owner workspace's stream-end treats this workspace turn while active.
@@ -118,6 +124,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
       .passthrough()
       .optional(),
     deferredMessageIds: z.array(z.string().min(1)).optional(),
+    provisionalOutcome: z.boolean().optional(),
     error: z.string().optional(),
     attentionPolicy: BackgroundWorkAttentionPolicySchema.optional(),
     directParentResultDeliveryRequiredAt: z.string().optional(),

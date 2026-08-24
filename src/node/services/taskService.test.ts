@@ -5003,6 +5003,136 @@ describe("TaskService", () => {
     });
   });
 
+  test("correlated terminal replaces a provisional idle-wake completion", async () => {
+    // The provisional completion from an uncorrelated wake end must stay
+    // replaceable: a later strictly-correlated stream-end carries the real
+    // outcome and wins over the synthetic wake report.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+    const wakeOutput = createMuxMessage(
+      "msg_subagent_wake_stream",
+      "assistant",
+      "Sub-agent survey update",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect((await historyService.appendToHistory(created.workspaceId, wakeOutput)).success).toBe(
+      true
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_subagent_wake_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Sub-agent survey update" }],
+    });
+    expect(await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId)).toMatchObject({
+      status: "completed",
+      reportMarkdown: "Sub-agent survey update",
+    });
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_real_final",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+        muxMetadata: {
+          type: "workspace-turn-task",
+          taskHandleId: created.taskId,
+          ownerWorkspaceId: parentId,
+          turnId: "turn",
+        },
+      },
+      parts: [{ type: "text", text: "Real final report" }],
+    });
+
+    expect(await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId)).toMatchObject({
+      status: "completed",
+      reportMarkdown: "Real final report",
+    });
+  });
+
+  test("deferred wake end settles once continuation evidence disappears", async () => {
+    // Continuation signals can vanish without producing another stream-end
+    // (rejected queued send, abandoned retry, removed monitor wake). The
+    // persisted deferred marker must stop the handle counting as live so stale
+    // recovery settles it from the deferred wake output instead of blocking
+    // the owner until restart.
+    let monitorWakePending = true;
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest({
+      hasPendingBashMonitorWakeContinuation: mock(() => monitorWakePending),
+    });
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+    const wakeOutput = createMuxMessage(
+      "msg_subagent_wake_stream",
+      "assistant",
+      "Sub-agent survey update",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect((await historyService.appendToHistory(created.workspaceId, wakeOutput)).success).toBe(
+      true
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_subagent_wake_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Sub-agent survey update" }],
+    });
+    expect(await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId)).toMatchObject({
+      status: "running",
+    });
+
+    const store = (
+      taskService as unknown as {
+        taskHandleStore: {
+          getWorkspaceTurn: (
+            ownerWorkspaceId: string,
+            handleId: string
+          ) => Promise<{ deferredMessageIds?: string[] } | null>;
+        };
+      }
+    ).taskHandleStore;
+    const record = await store.getWorkspaceTurn(parentId, created.taskId);
+    expect(record?.deferredMessageIds).toContain("msg_subagent_wake_stream");
+
+    monitorWakePending = false;
+    expect(await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId)).toMatchObject({
+      status: "completed",
+      reportMarkdown: "Sub-agent survey update",
+    });
+  });
+
   test("compaction-preserved correlation anchors the turn for post-compaction wake ends", async () => {
     // Auto-compaction hides the correlated prompt behind a summary boundary;
     // the preserved pendingFollowUp correlation must still anchor the turn so

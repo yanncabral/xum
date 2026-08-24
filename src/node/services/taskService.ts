@@ -7066,15 +7066,20 @@ export class TaskService {
           "settleWorkspaceTurn requires current record to match workspaceId"
         );
 
-        // A completed record is immutable; a self-heal-eligible settled record (transient
-        // error / stale restart interrupt — never an explicit user interrupt) may be
-        // corrected once by an explicitly allowed resettle, but only when the new settlement
-        // actually changes the outcome (duplicate stream-end replays must stay idempotent).
+        // A completed record is immutable — except one settled provisionally
+        // from an uncorrelated wake stream-end, which a later strictly-
+        // correlated stream-end must be able to replace with the real outcome.
+        // A self-heal-eligible settled record (transient error / stale restart
+        // interrupt — never an explicit user interrupt) may otherwise be
+        // corrected once by an explicitly allowed resettle, but only when the
+        // new settlement actually changes the outcome (duplicate stream-end
+        // replays must stay idempotent).
+        const currentIsProvisional = current.provisionalOutcome === true;
         const resettleStaleTerminal =
           params.allowTerminalResettle === true &&
           this.isTerminalWorkspaceTurnStatus(current.status) &&
-          current.status !== "completed" &&
-          isSelfHealEligibleSettledWorkspaceTurn(current) &&
+          (current.status !== "completed" || currentIsProvisional) &&
+          (currentIsProvisional || isSelfHealEligibleSettledWorkspaceTurn(current)) &&
           (params.next.status !== current.status || params.next.messageId !== current.messageId);
         if (this.isTerminalWorkspaceTurnStatus(current.status) && !resettleStaleTerminal) {
           const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(params.record.workspaceId);
@@ -7124,6 +7129,7 @@ export class TaskService {
             nextStatus: nextRecord.status,
           });
           delete nextRecord.terminalAttentionNotifiedAt;
+          delete nextRecord.provisionalOutcome;
         }
         const requiresDirectParentDelivery =
           this.workspaceTurnRequiresDirectParentDelivery(nextRecord);
@@ -9809,7 +9815,9 @@ export class TaskService {
     const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
     const hasRuntimeActivity =
       this.aiService.isStreaming(record.workspaceId) ||
-      this.workspaceService.hasPendingQueuedOrPreparingTurn(record.workspaceId);
+      this.workspaceService.hasPendingQueuedOrPreparingTurn(record.workspaceId) ||
+      this.workspaceService.hasPendingAutoRetry(record.workspaceId) ||
+      this.workspaceService.hasPendingBashMonitorWakeContinuation(record.workspaceId);
     if (hasRuntimeActivity) {
       return true;
     }
@@ -10968,6 +10976,30 @@ export class TaskService {
     };
   }
 
+  /**
+   * Terminal event for a deferred UNCORRELATED wake stream-end read back from
+   * history during stale recovery. The deferred marker replaces the correlation
+   * check that buildWorkspaceTurnStreamEndEventFromHistory performs.
+   */
+  private buildDeferredWakeEndEventFromHistory(
+    record: WorkspaceTurnTaskHandleRecord,
+    message: MuxMessage
+  ): StreamEndEvent | null {
+    if (message.role !== "assistant" || message.metadata?.partial === true) {
+      return null;
+    }
+    return {
+      type: "stream-end",
+      workspaceId: record.workspaceId,
+      messageId: message.id,
+      metadata: {
+        ...message.metadata,
+        model: coerceNonEmptyString(message.metadata?.model) ?? record.modelString ?? defaultModel,
+      },
+      parts: message.parts as StreamEndEvent["parts"],
+    };
+  }
+
   private buildTerminalWorkspaceTurnRecordFromEvent(
     record: WorkspaceTurnTaskHandleRecord,
     event: StreamEndEvent,
@@ -10976,6 +11008,9 @@ export class TaskService {
     const baseRecord = { ...record };
     delete baseRecord.error;
     delete baseRecord.deferredMessageIds;
+    // Correlated terminal settlements are final; never inherit the provisional
+    // marker from an earlier uncorrelated wake settlement.
+    delete baseRecord.provisionalOutcome;
     // A "tool-calls" finish on a delegated turn backed by queue-dispatch
     // evidence is a queue cut: some other queued input (a manual user message,
     // /compact) dispatched at the tool boundary and superseded the turn
@@ -11054,10 +11089,18 @@ export class TaskService {
 
     const allowDeferredMessages = !(await this.hasActiveWorkspaceTurnDeferredBlockers(record));
     for (const message of historyResult.data.toReversed()) {
-      if (this.isDeferredWorkspaceTurnMessage(record, message.id) && !allowDeferredMessages) {
+      const isDeferred = this.isDeferredWorkspaceTurnMessage(record, message.id);
+      if (isDeferred && !allowDeferredMessages) {
         continue;
       }
-      const event = this.buildWorkspaceTurnStreamEndEventFromHistory(record, message);
+      // Deferred uncorrelated wake ends carry no correlation to match, but the
+      // deferred marker itself proves this handler accepted the end as the
+      // turn's interim last activity. Recover them as terminal events once
+      // blockers clear; otherwise a continuation that vanishes without another
+      // stream-end would block the owner until restart.
+      const event =
+        this.buildWorkspaceTurnStreamEndEventFromHistory(record, message) ??
+        (isDeferred ? this.buildDeferredWakeEndEventFromHistory(record, message) : null);
       if (event != null) {
         // History order alone cannot prove a queue cut (a later unrelated user
         // message is not causal evidence), so stale recovery conservatively
@@ -11195,23 +11238,28 @@ export class TaskService {
       }
 
       // Synthetic wake rows continue the delegated work instead of redirecting
-      // it. Defer settlement while any continuation evidence is live; a later
-      // correlated terminal will settle the handle. When the workspace is
-      // otherwise idle, this uncorrelated wake end IS the delegated turn's last
-      // activity — settle from it so the owner receives a real outcome instead
-      // of a handle stranded as running until restart recovery. A later
-      // correlated end can still correct this via allowTerminalResettle.
-      if (this.hasLiveUncorrelatedWakeContinuationEvidence(event, record)) {
-        log.debug("Ignoring uncorrelated wake stream-end with live continuation evidence", {
+      // it. Defer settlement while any continuation evidence is live, and
+      // persist the end as deferred so the handle stops counting as live once
+      // that evidence disappears without producing another stream-end (a
+      // rejected queued send, an abandoned retry, a removed monitor wake).
+      // Stale recovery then settles from this persisted event. When the
+      // workspace is otherwise idle, this uncorrelated wake end IS the
+      // delegated turn's last activity — settle from it provisionally so the
+      // owner receives a real outcome; a later correlated end can still replace
+      // it via allowTerminalResettle + provisionalOutcome.
+      if (await this.hasLiveUncorrelatedWakeContinuationEvidence(event, record)) {
+        log.debug("Deferring uncorrelated wake stream-end with live continuation evidence", {
           workspaceId: event.workspaceId,
           taskHandleId: record.handleId,
           streamEndMessageId: event.messageId,
         });
+        await this.persistDeferredUncorrelatedWakeEnd(record, event);
         return true;
       }
       const terminal = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
         queueCutSupersedeEvidence: false,
       });
+      terminal.provisionalOutcome = true;
       await this.settleWorkspaceTurn({
         record,
         next: terminal,
@@ -11257,12 +11305,17 @@ export class TaskService {
 
   /**
    * Live evidence that more work for this delegated turn is still queued or
-   * streaming after an uncorrelated wake stream-end.
+   * streaming after an uncorrelated wake stream-end. Includes descendant,
+   * workflow, and nested-turn blockers because a continuing reported-agent
+   * workspace skips the parent-side active-descendant scan in handleStreamEnd.
    */
-  private hasLiveUncorrelatedWakeContinuationEvidence(
+  private async hasLiveUncorrelatedWakeContinuationEvidence(
     event: StreamEndEvent,
     record: WorkspaceTurnTaskHandleRecord
-  ): boolean {
+  ): Promise<boolean> {
+    if (await this.hasActiveWorkspaceTurnDeferredBlockers(record)) {
+      return true;
+    }
     if (this.workspaceService.hasPendingQueuedOrPreparingTurn(event.workspaceId)) {
       return true;
     }
@@ -11285,6 +11338,36 @@ export class TaskService {
     return activeStream != null && activeStream.messageId !== event.messageId;
   }
 
+  /**
+   * Persists an uncorrelated wake stream-end as deferred on the active record.
+   * markWorkspaceTurnStreamEndDeferred cannot be reused because it keys off
+   * turn correlation, which these events intentionally lack. The marker makes
+   * isLiveWorkspaceTurn stop treating the handle as live once blockers clear,
+   * and lets stale recovery settle from this exact message.
+   */
+  private async persistDeferredUncorrelatedWakeEnd(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): Promise<void> {
+    await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
+      const current = await this.taskHandleStore.getWorkspaceTurn(
+        record.ownerWorkspaceId,
+        record.handleId
+      );
+      if (current == null || !isActiveWorkspaceTurnTaskStatus(current.status)) {
+        return;
+      }
+      if ((current.deferredMessageIds ?? []).includes(event.messageId)) {
+        return;
+      }
+      await this.taskHandleStore.upsertWorkspaceTurn({
+        ...current,
+        updatedAt: getIsoNow(),
+        deferredMessageIds: [...(current.deferredMessageIds ?? []), event.messageId],
+      });
+    });
+  }
+
   private async settleWorkspaceTurnSupersededFromUncorrelatedStreamEnd(
     record: WorkspaceTurnTaskHandleRecord,
     event: StreamEndEvent
@@ -11297,6 +11380,8 @@ export class TaskService {
       messageId: event.messageId,
       error,
     };
+    delete next.provisionalOutcome;
+    delete next.deferredMessageIds;
     await this.settleWorkspaceTurn({
       record,
       next,
