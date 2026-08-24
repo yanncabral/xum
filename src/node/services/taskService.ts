@@ -1171,6 +1171,15 @@ function isResetBoundaryMessage(message: MuxMessage): boolean {
   return message.metadata?.contextBoundaryKind === CONTEXT_BOUNDARY_KINDS.RESET;
 }
 
+/**
+ * A human-typed user row in the child workspace. Synthetic rows (sub-agent
+ * progress reports, bash-monitor wakes, family messages) are also dispatched as
+ * user turns, but they continue the delegated work instead of redirecting it.
+ */
+function isManualChildWorkspaceInput(message: MuxMessage): boolean {
+  return message.role === "user" && message.metadata?.synthetic !== true;
+}
+
 function isWorkflowSupersessionMessage(message: MuxMessage): boolean {
   return isManualUserSupersessionMessage(message) || isResetBoundaryMessage(message);
 }
@@ -11103,39 +11112,6 @@ export class TaskService {
     };
   }
 
-  private async isStreamEndBeforeWorkspaceTurnPrompt(
-    record: WorkspaceTurnTaskHandleRecord,
-    event: StreamEndEvent
-  ): Promise<boolean> {
-    const historyResult = await this.historyService.getHistoryFromLatestBoundary(event.workspaceId);
-    if (!historyResult.success) {
-      log.warn("Could not compare uncorrelated stream-end history for workspace turn", {
-        workspaceId: event.workspaceId,
-        handleId: record.handleId,
-        error: historyResult.error,
-      });
-      return false;
-    }
-
-    let streamEndIndex = -1;
-    let promptIndex = -1;
-    for (const [index, message] of historyResult.data.entries()) {
-      if (message.id === event.messageId) {
-        streamEndIndex = index;
-      }
-      const metadata = this.getWorkspaceTurnMetadataFromValue(message.metadata?.muxMetadata);
-      if (
-        metadata?.taskHandleId === record.handleId &&
-        metadata.ownerWorkspaceId === record.ownerWorkspaceId &&
-        metadata.turnId === record.turnId
-      ) {
-        promptIndex = index;
-      }
-    }
-
-    return streamEndIndex !== -1 && promptIndex !== -1 && streamEndIndex < promptIndex;
-  }
-
   private async interruptWorkspaceTurnFromUncorrelatedStreamEnd(
     event: StreamEndEvent
   ): Promise<boolean> {
@@ -11167,13 +11143,63 @@ export class TaskService {
       return true;
     }
 
-    if (await this.isStreamEndBeforeWorkspaceTurnPrompt(record, event)) {
+    const historyResult = await this.historyService.getHistoryFromLatestBoundary(event.workspaceId);
+    if (!historyResult.success) {
+      log.warn("Could not compare uncorrelated stream-end history for workspace turn", {
+        workspaceId: event.workspaceId,
+        handleId: record.handleId,
+        error: historyResult.error,
+      });
+      return false;
+    }
+
+    let streamEndIndex = -1;
+    let promptIndex = -1;
+    for (const [index, message] of historyResult.data.entries()) {
+      if (message.id === event.messageId) {
+        streamEndIndex = index;
+      }
+      const metadata = this.getWorkspaceTurnMetadataFromValue(message.metadata?.muxMetadata);
+      if (
+        metadata?.taskHandleId === record.handleId &&
+        metadata.ownerWorkspaceId === record.ownerWorkspaceId &&
+        metadata.turnId === record.turnId
+      ) {
+        promptIndex = index;
+      }
+    }
+
+    // A stale uncorrelated end that predates the turn's prompt cannot supersede it.
+    if (streamEndIndex !== -1 && promptIndex !== -1 && streamEndIndex < promptIndex) {
       log.debug("Ignoring stale uncorrelated stream-end before queued workspace turn prompt", {
         workspaceId: event.workspaceId,
         taskHandleId: record.handleId,
         streamEndMessageId: event.messageId,
       });
       return true;
+    }
+
+    // Wake continuations (sub-agent progress reports, bash-monitor wakes, family
+    // messages) dispatch as synthetic user turns whose streams can end without
+    // the turn's correlation metadata while the delegated turn is still open.
+    // Such an uncorrelated stream-end continues the delegated work; only manual
+    // input between the turn prompt and this stream-end proves the workspace was
+    // redirected away from the delegated turn. Without this guard the handle
+    // settles interrupted mid-work and the owner sees a false terminal while the
+    // child keeps streaming.
+    if (promptIndex !== -1) {
+      const scanEnd = streamEndIndex === -1 ? historyResult.data.length : streamEndIndex;
+      const hasManualSupersessionInput = historyResult.data
+        .slice(promptIndex + 1, scanEnd)
+        .some(isManualChildWorkspaceInput);
+      if (!hasManualSupersessionInput) {
+        log.debug("Ignoring uncorrelated wake stream-end while delegated workspace turn is open", {
+          workspaceId: event.workspaceId,
+          taskHandleId: record.handleId,
+          streamEndMessageId: event.messageId,
+        });
+        return true;
+      }
     }
 
     const error = "Workspace turn superseded by an uncorrelated workspace stream-end";

@@ -4870,6 +4870,98 @@ describe("TaskService", () => {
     expect(snapshot?.error).toBeUndefined();
   });
 
+  test("mid-turn uncorrelated wake stream-end does not interrupt an active workspace turn", async () => {
+    // Sub-agent progress reports and bash-monitor wakes dispatch new streams
+    // inside the child while the watched delegated turn still runs. When such a
+    // wake stream ends uncorrelated (no workspace-turn muxMetadata) mid-turn,
+    // the handle must stay active; settling it interrupted reports a false
+    // terminal to the owner while the child keeps working.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+    const wakeOutput = createMuxMessage(
+      "msg_subagent_wake_stream",
+      "assistant",
+      "Sub-agent survey update",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect((await historyService.appendToHistory(created.workspaceId, wakeOutput)).success).toBe(
+      true
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_subagent_wake_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Sub-agent survey update" }],
+    });
+
+    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
+    expect(snapshot).toMatchObject({ status: "running", workspaceId: created.workspaceId });
+    expect(snapshot?.error).toBeUndefined();
+  });
+
+  test("manual user input still supersedes an active workspace turn on uncorrelated stream-end", async () => {
+    // Only manual (non-synthetic) user rows between the turn prompt and the
+    // uncorrelated stream-end prove the workspace was redirected away from the
+    // delegated turn; the handle must settle interrupted in that case.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+    const manualInput = createMuxMessage("manual-input", "user", "Stop that, do something else");
+    expect((await historyService.appendToHistory(created.workspaceId, manualInput)).success).toBe(
+      true
+    );
+    const redirectOutput = createMuxMessage(
+      "msg_redirect_stream",
+      "assistant",
+      "Working on the new request",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect(
+      (await historyService.appendToHistory(created.workspaceId, redirectOutput)).success
+    ).toBe(true);
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_redirect_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Working on the new request" }],
+    });
+
+    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
+    expect(snapshot).toMatchObject({
+      status: "interrupted",
+      error: "Workspace turn superseded by an uncorrelated workspace stream-end",
+    });
+  });
+
   test("compaction stream-end does not advance a running persistent child toward recovery", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
