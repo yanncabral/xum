@@ -4870,13 +4870,15 @@ describe("TaskService", () => {
     expect(snapshot?.error).toBeUndefined();
   });
 
-  test("mid-turn uncorrelated wake stream-end does not interrupt an active workspace turn", async () => {
+  test("uncorrelated wake stream-end with live continuation evidence keeps the handle active", async () => {
     // Sub-agent progress reports and bash-monitor wakes dispatch new streams
     // inside the child while the watched delegated turn still runs. When such a
-    // wake stream ends uncorrelated (no workspace-turn muxMetadata) mid-turn,
-    // the handle must stay active; settling it interrupted reports a false
-    // terminal to the owner while the child keeps working.
-    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+    // wake stream ends uncorrelated (no workspace-turn muxMetadata) and more
+    // work is still queued or streaming, settling interrupted would report a
+    // false terminal while the child keeps working; defer to the real terminal.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest({
+      hasPendingBashMonitorWakeContinuation: mock(() => true),
+    });
 
     const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
       muxMetadata: {
@@ -4912,6 +4914,104 @@ describe("TaskService", () => {
     const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
     expect(snapshot).toMatchObject({ status: "running", workspaceId: created.workspaceId });
     expect(snapshot?.error).toBeUndefined();
+  });
+
+  test("idle uncorrelated wake stream-end settles the delegated turn from the wake output", async () => {
+    // When a synthetic wake's stream is the delegated turn's last activity and
+    // nothing else is queued or streaming, that end IS the turn outcome.
+    // Ignoring it unconditionally would strand the handle as running until
+    // restart recovery instead of delivering a real report to the owner.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const prompt = createMuxMessage("turn-prompt", "user", "Summarize the repo", {
+      muxMetadata: {
+        type: "workspace-turn-task",
+        taskHandleId: created.taskId,
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, prompt)).success).toBe(true);
+    const wakeOutput = createMuxMessage(
+      "msg_subagent_wake_stream",
+      "assistant",
+      "Sub-agent survey update",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect((await historyService.appendToHistory(created.workspaceId, wakeOutput)).success).toBe(
+      true
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_subagent_wake_stream",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Sub-agent survey update" }],
+    });
+
+    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
+    expect(snapshot).toMatchObject({
+      status: "completed",
+      workspaceId: created.workspaceId,
+      reportMarkdown: "Sub-agent survey update",
+    });
+  });
+
+  test("compaction-preserved correlation anchors the turn for post-compaction wake ends", async () => {
+    // Auto-compaction hides the correlated prompt behind a summary boundary;
+    // the preserved pendingFollowUp correlation must still anchor the turn so
+    // a later uncorrelated wake end does not supersede it.
+    const { parentId, taskService, historyService, created } = await startWorkspaceTurnForTest();
+
+    const compactionSummary = createMuxMessage("compaction-summary", "user", "Compacted context", {
+      muxMetadata: {
+        type: "compaction-summary",
+        pendingFollowUp: {
+          model: "anthropic:claude-opus-4-6",
+          agentId: "exec",
+          text: "Continue the delegated work",
+          workspaceTurnMetadata: {
+            type: "workspace-turn-task",
+            taskHandleId: created.taskId,
+            ownerWorkspaceId: parentId,
+            turnId: "turn",
+          },
+        },
+      },
+    });
+    expect(
+      (await historyService.appendToHistory(created.workspaceId, compactionSummary)).success
+    ).toBe(true);
+    const wakeOutput = createMuxMessage(
+      "msg_post_compaction_wake",
+      "assistant",
+      "Post-compaction wake output",
+      { model: "anthropic:claude-opus-4-6", agentId: "exec", finishReason: "stop" }
+    );
+    expect((await historyService.appendToHistory(created.workspaceId, wakeOutput)).success).toBe(
+      true
+    );
+
+    await handleTaskServiceStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: "msg_post_compaction_wake",
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Post-compaction wake output" }],
+    });
+
+    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, created.taskId);
+    expect(snapshot?.status).not.toBe("interrupted");
+    expect(snapshot).toMatchObject({ status: "completed" });
   });
 
   test("manual user input still supersedes an active workspace turn on uncorrelated stream-end", async () => {

@@ -11159,12 +11159,13 @@ export class TaskService {
       if (message.id === event.messageId) {
         streamEndIndex = index;
       }
-      const metadata = this.getWorkspaceTurnMetadataFromValue(message.metadata?.muxMetadata);
-      if (
-        metadata?.taskHandleId === record.handleId &&
-        metadata.ownerWorkspaceId === record.ownerWorkspaceId &&
-        metadata.turnId === record.turnId
-      ) {
+      // Auto-compaction hides the original correlated prompt behind a summary
+      // boundary, but the boundary preserves the turn correlation on
+      // compaction-summary.pendingFollowUp.workspaceTurnMetadata (mirrors
+      // AgentSession.inheritOpenWorkspaceTurnMetadata). Treat either form as
+      // this turn's prompt anchor so post-compaction wakes stay guarded.
+      const anchor = this.getWorkspaceTurnAnchorForRecord(record, message);
+      if (anchor) {
         promptIndex = index;
       }
     }
@@ -11179,29 +11180,111 @@ export class TaskService {
       return true;
     }
 
-    // Wake continuations (sub-agent progress reports, bash-monitor wakes, family
-    // messages) dispatch as synthetic user turns whose streams can end without
-    // the turn's correlation metadata while the delegated turn is still open.
-    // Such an uncorrelated stream-end continues the delegated work; only manual
-    // input between the turn prompt and this stream-end proves the workspace was
-    // redirected away from the delegated turn. Without this guard the handle
-    // settles interrupted mid-work and the owner sees a false terminal while the
-    // child keeps streaming.
     if (promptIndex !== -1) {
       const scanEnd = streamEndIndex === -1 ? historyResult.data.length : streamEndIndex;
       const hasManualSupersessionInput = historyResult.data
         .slice(promptIndex + 1, scanEnd)
         .some(isManualChildWorkspaceInput);
-      if (!hasManualSupersessionInput) {
-        log.debug("Ignoring uncorrelated wake stream-end while delegated workspace turn is open", {
+      if (hasManualSupersessionInput) {
+        await this.settleWorkspaceTurnSupersededFromUncorrelatedStreamEnd(record, event);
+        return true;
+      }
+
+      // Synthetic wake rows continue the delegated work instead of redirecting
+      // it. Defer settlement while any continuation evidence is live; a later
+      // correlated terminal will settle the handle. When the workspace is
+      // otherwise idle, this uncorrelated wake end IS the delegated turn's last
+      // activity — settle from it so the owner receives a real outcome instead
+      // of a handle stranded as running until restart recovery. A later
+      // correlated end can still correct this via allowTerminalResettle.
+      if (this.hasLiveUncorrelatedWakeContinuationEvidence(event, record)) {
+        log.debug("Ignoring uncorrelated wake stream-end with live continuation evidence", {
           workspaceId: event.workspaceId,
           taskHandleId: record.handleId,
           streamEndMessageId: event.messageId,
         });
         return true;
       }
+      const terminal = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
+        queueCutSupersedeEvidence: false,
+      });
+      await this.settleWorkspaceTurn({
+        record,
+        next: terminal,
+        waiterSettlement:
+          terminal.status === "completed"
+            ? { status: "completed", result: this.buildWorkspaceTurnWaitResult(terminal) }
+            : { status: "error", error: new Error(terminal.error ?? "Workspace turn failed") },
+        allowTerminalResettle: true,
+      });
+      return true;
     }
 
+    // No anchor in the visible history epoch (e.g. the boundary consumed it and
+    // preserved no correlation): fail safe to the pre-existing supersede path.
+    await this.settleWorkspaceTurnSupersededFromUncorrelatedStreamEnd(record, event);
+    return true;
+  }
+
+  /** Whether the message anchors this record's delegated turn directly or via compaction preservation. */
+  private getWorkspaceTurnAnchorForRecord(
+    record: WorkspaceTurnTaskHandleRecord,
+    message: MuxMessage
+  ): boolean {
+    const muxMetadata = message.metadata?.muxMetadata;
+    if (muxMetadata?.type === "workspace-turn-task") {
+      return (
+        muxMetadata.taskHandleId === record.handleId &&
+        muxMetadata.ownerWorkspaceId === record.ownerWorkspaceId &&
+        muxMetadata.turnId === record.turnId
+      );
+    }
+    if (muxMetadata?.type === "compaction-summary") {
+      const preserved = muxMetadata.pendingFollowUp?.workspaceTurnMetadata;
+      return (
+        preserved != null &&
+        preserved.taskHandleId === record.handleId &&
+        preserved.ownerWorkspaceId === record.ownerWorkspaceId &&
+        preserved.turnId === record.turnId
+      );
+    }
+    return false;
+  }
+
+  /**
+   * Live evidence that more work for this delegated turn is still queued or
+   * streaming after an uncorrelated wake stream-end.
+   */
+  private hasLiveUncorrelatedWakeContinuationEvidence(
+    event: StreamEndEvent,
+    record: WorkspaceTurnTaskHandleRecord
+  ): boolean {
+    if (this.workspaceService.hasPendingQueuedOrPreparingTurn(event.workspaceId)) {
+      return true;
+    }
+    if (this.workspaceService.hasPendingAutoRetry(event.workspaceId)) {
+      return true;
+    }
+    if (this.workspaceService.hasPendingBashMonitorWakeContinuation(event.workspaceId)) {
+      return true;
+    }
+    const correlation = {
+      type: "workspace-turn-task" as const,
+      taskHandleId: record.handleId,
+      ownerWorkspaceId: record.ownerWorkspaceId,
+      turnId: record.turnId,
+    };
+    if (this.workspaceService.hasPendingWorkspaceTurnContinuation(event.workspaceId, correlation)) {
+      return true;
+    }
+    const activeStream = this.aiService.getStreamInfo(event.workspaceId);
+    return activeStream != null && activeStream.messageId !== event.messageId;
+  }
+
+  private async settleWorkspaceTurnSupersededFromUncorrelatedStreamEnd(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): Promise<void> {
     const error = "Workspace turn superseded by an uncorrelated workspace stream-end";
     const next: WorkspaceTurnTaskHandleRecord = {
       ...record,
@@ -11215,7 +11298,6 @@ export class TaskService {
       next,
       waiterSettlement: { status: "error", error: new Error(error) },
     });
-    return true;
   }
 
   /**
